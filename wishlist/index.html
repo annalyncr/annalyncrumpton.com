@@ -63,6 +63,7 @@
   .item {
     position: absolute;
     display: grid;
+    grid-template: 100% / 100%; /* keeps tall photos inside their box instead of spilling out the bottom */
     place-items: center;
     padding: 0;
     border: 0;
@@ -136,6 +137,7 @@
       position: relative; left: auto !important; top: auto !important;
       width: min(var(--mobile-w), 42vw) !important;
       height: var(--mobile-h) !important;
+      max-width: 100%;
       max-height: 170px;
       transform: rotate(var(--rotate, 0deg));
     }
@@ -144,7 +146,7 @@
   }
   @media (max-width: 390px) {
     .items { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 22px; }
-    .item { max-width: 42vw; max-height: 150px; }
+    .item { max-height: 150px; }
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
@@ -270,45 +272,90 @@ function renderItems() {
   positionItems();
 }
 
-function positionItems() {
-  if (window.matchMedia('(max-width: 700px)').matches) return;
-  const w = page.clientWidth, h = Math.max(page.clientHeight, window.innerHeight);
-  const buttons = [...container.children];
-  const centerX = w / 2, centerY = h / 2;
-  const reservedW = Math.min(440, w * .43), reservedH = 230;
-  const placed = [];
-  const seeded = (n) => {
-    const x = Math.sin(n * 127.1 + 18.7) * 43758.5453;
-    return x - Math.floor(x);
+// ---- Scatter settings: safe to play with! ----
+const EDGE_GAP = 16;    // smallest space (px) between a picture and the edge of the screen
+const ITEM_GAP = 14;    // smallest space (px) between two pictures
+const TITLE_GAP = 10;   // smallest space (px) between a picture and the title / hint text
+const MIN_SCALE = 0.6;  // on small windows pictures may shrink to 60% before the page grows taller
+const HOVER_SCALE = 1.09; // matches scale(1.09) in the .item:hover CSS, so hovering never gets cut off
+
+// Repeatable "random" number from 0 to 1: the same n always gives the same answer.
+function seeded(n) {
+  const x = Math.sin(n * 127.1 + 18.7) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+// Half the width and height a picture really takes up once it is tilted.
+function halfSize(item, scale) {
+  const angle = Math.abs(item.r) * Math.PI / 180;
+  const w = item.w * scale, h = item.h * scale;
+  return {
+    x: (w * Math.cos(angle) + h * Math.sin(angle)) / 2,
+    y: (w * Math.sin(angle) + h * Math.cos(angle)) / 2
   };
-  buttons.forEach((button, i) => {
-    const item = wishlist[i];
-    const bw = item.w, bh = item.h;
+}
+
+// Tries to scatter every picture. Returns a list of spots, or null if something didn't fit.
+function tryScatter(w, h, scale, attempt, textAreas) {
+  const placed = [];
+  for (let i = 0; i < wishlist.length; i++) {
+    const half = halfSize(wishlist[i], scale);
+    // The picture's center must stay at least this far from each edge.
+    const marginX = half.x * HOVER_SCALE + EDGE_GAP;
+    const marginY = half.y * HOVER_SCALE + EDGE_GAP;
+    if (w < marginX * 2 || h < marginY * 2) return null;
     let best = null, bestScore = -Infinity;
     for (let k = 0; k < 160; k++) {
-      const x = 45 + seeded(i * 311 + k * 7 + 1) * (w - 90);
-      const y = 55 + seeded(i * 197 + k * 13 + 9) * (h - 110);
-      const insideTitle = Math.abs(x-centerX) < reservedW/2 + bw*.38 && Math.abs(y-centerY) < reservedH/2 + bh*.38;
-      if (insideTitle) continue;
-      let minDist = Infinity, collision = false;
-      for (const p of placed) {
-        const dx = x-p.x, dy = y-p.y;
-        const safeX = (bw+p.w)/2 + 20, safeY = (bh+p.h)/2 + 18;
-        if (Math.abs(dx) < safeX && Math.abs(dy) < safeY) collision = true;
-        minDist = Math.min(minDist, Math.hypot(dx, dy));
+      const x = marginX + seeded(i * 311 + k * 7 + 1 + attempt * 1009) * (w - marginX * 2);
+      const y = marginY + seeded(i * 197 + k * 13 + 9 + attempt * 2003) * (h - marginY * 2);
+      const onText = textAreas.some(t =>
+        Math.abs(x - t.x) < t.halfW + half.x + TITLE_GAP && Math.abs(y - t.y) < t.halfH + half.y + TITLE_GAP);
+      if (onText) continue;
+      const onPicture = placed.some(p =>
+        Math.abs(x - p.x) < half.x + p.half.x + ITEM_GAP && Math.abs(y - p.y) < half.y + p.half.y + ITEM_GAP);
+      if (onPicture) continue;
+      // Prefer spots far from the other pictures, so they spread out.
+      const nearest = Math.min(260, ...placed.map(p => Math.hypot(x - p.x, y - p.y)));
+      const edge = Math.min(x, w - x, y, h - y);
+      const score = nearest + Math.min(edge, 100) * .22;
+      if (score > bestScore) { bestScore = score; best = { x, y, half }; }
+    }
+    if (!best) return null;
+    placed.push(best);
+  }
+  return placed;
+}
+
+function positionItems() {
+  page.style.minHeight = ''; // undo any extra height from the last layout
+  if (window.matchMedia('(max-width: 700px)').matches || !wishlist.length) return;
+  const heading = document.querySelector('.heading'), hint = document.getElementById('hint');
+  const w = page.clientWidth, windowH = page.clientHeight;
+  let h = windowH, scale = 1, spots = null;
+
+  // First try full size, then shrink a little at a time, then make the page taller (it scrolls).
+  for (let grow = 0; grow < 30 && !spots; grow++) {
+    h = Math.round(windowH * (1 + grow * .1));
+    const textAreas = [
+      { x: w / 2, y: h / 2, halfW: heading.offsetWidth / 2, halfH: heading.offsetHeight / 2 },
+      { x: w / 2, y: h - 22 - hint.offsetHeight / 2, halfW: hint.offsetWidth / 2, halfH: hint.offsetHeight / 2 }
+    ];
+    for (let step = 0; !spots; step++) {
+      scale = 1 - step * .05;
+      if (scale < MIN_SCALE - .001) break;
+      for (let attempt = 0; attempt < 8 && !spots; attempt++) {
+        spots = tryScatter(w, h, scale, attempt, textAreas);
       }
-      if (collision) continue;
-      const edge = Math.min(x, w-x, y, h-y);
-      const score = Math.min(minDist, 260) + Math.min(edge, 100)*.22;
-      if (score > bestScore) { bestScore = score; best = {x,y}; }
     }
-    if (!best) {
-      const fallback = [{x:.12,y:.25},{x:.86,y:.22},{x:.12,y:.75},{x:.88,y:.75},{x:.5,y:.1},{x:.5,y:.9},{x:.25,y:.12},{x:.75,y:.88},{x:.08,y:.5},{x:.92,y:.5}][i%10];
-      best = {x:w*fallback.x,y:h*fallback.y};
-    }
-    button.style.left = `${best.x}px`;
-    button.style.top = `${best.y}px`;
-    placed.push({x:best.x,y:best.y,w:bw,h:bh});
+  }
+  if (!spots) return;
+
+  if (h > windowH) page.style.minHeight = `${h}px`;
+  [...container.children].forEach((button, i) => {
+    button.style.width = `${wishlist[i].w * scale}px`;
+    button.style.height = `${wishlist[i].h * scale}px`;
+    button.style.left = `${spots[i].x}px`;
+    button.style.top = `${spots[i].y}px`;
   });
 }
 
@@ -363,8 +410,8 @@ async function loadWishlist() {
     if (missing.length) throw new Error(`Missing spreadsheet columns: ${missing.join(', ')}. Check the header row spelling.`);
     wishlist = rows.filter(row => row.name && (String(row.active || '').trim() === '' || truthy(row.active))).map(normalizeItem);
     if (!wishlist.length) throw new Error('No active wishlist items were found. Set active to TRUE for items you want displayed.');
-    renderItems();
     hint.textContent = 'click an object to take a closer look';
+    renderItems();
   } catch (error) {
     console.error('Could not load wishlist feed:', error);
     hint.textContent = 'wishlist could not load — please check the published spreadsheet';
